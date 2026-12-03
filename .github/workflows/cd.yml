@@ -1,0 +1,52 @@
+name: cd
+
+# Deploy main to the single Linux VM target (master prompt Phase 6 default) with Docker Compose.
+# Secrets (repository settings): DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY. The VM holds its own
+# .env (never in git). Rollback = re-run this workflow on the previous commit (workflow_dispatch).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "git ref to deploy (rollback: previous good sha)"
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: prod
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - name: Build images (fail fast before touching the VM)
+        run: |
+          docker build -f infra/superset/Dockerfile -t gridpulse-superset:0.1.0 .
+          docker build -f infra/airflow/Dockerfile -t gridpulse-airflow:0.1.0 .
+      - name: Deploy over SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USER: ${{ secrets.DEPLOY_USER }}
+          REF: ${{ inputs.ref || github.sha }}
+        run: |
+          install -m 600 /dev/null ~/.ssh_key && echo "$SSH_KEY" > ~/.ssh_key
+          ssh -i ~/.ssh_key -o StrictHostKeyChecking=accept-new "$USER@$HOST" bash -s -- "$REF" <<'REMOTE'
+          set -euo pipefail
+          cd /opt/gridpulse
+          git fetch --all --quiet && git checkout --quiet "$1"
+          docker compose exec -T postgres pg_dump -U postgres -d warehouse -n marts -Fc > "backups/marts_$(date +%Y%m%dT%H%M%S).dump" || true
+          docker compose build superset-init && docker compose build airflow-init
+          docker compose up -d --wait --wait-timeout 900
+          bash scripts/smoke_test.sh
+          REMOTE

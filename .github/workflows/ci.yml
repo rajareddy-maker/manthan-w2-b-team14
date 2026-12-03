@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.14"
+      - name: Install pinned dependencies
+        run: |
+          python -m pip install --upgrade pip==25.1.1
+          pip install -r requirements-dev.txt -c constraints.txt
+      - name: Lint (ruff, black, sqlfluff)
+        run: |
+          ruff check .
+          black --check .
+          sqlfluff lint dbt_project/models dbt_project/tests dbt_project/macros
+      - name: Unit tests
+        run: pytest tests/unit --cov
+      - name: dbt pipeline tests (crafted meter histories, DuckDB)
+        run: pytest tests/integration -m dbt
+      - name: GX validate (sample suite; layer suites run in the DAG's gx_gates task)
+        run: python data_quality/gx/run_checkpoint.py --suite sample
+      - name: Docker images build
+        run: |
+          docker build -f infra/superset/Dockerfile -t gridpulse-superset:ci .
+          docker build -f infra/airflow/Dockerfile -t gridpulse-airflow:ci .
