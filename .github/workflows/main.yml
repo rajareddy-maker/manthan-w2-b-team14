@@ -1,14 +1,23 @@
-name: cd
+name: ci-cd
 
-# Deploy main to the single Linux VM target (master prompt Phase 6 default) with Docker Compose.
-# Secrets (repository settings): DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY. The VM holds its own
-# .env (never in git). Rollback = re-run this workflow on the previous commit (workflow_dispatch).
-# Manual only until the VM and DEPLOY_* secrets exist; re-enable `push: branches: [main]` then.
+# One workflow for GridPulse CI + CD (US-18).
+#   CI  — every pull request and every push to main: lint, unit tests, dbt pipeline tests,
+#         GX checkpoint, Docker image builds.
+#   CD  — manual only (Actions -> ci-cd -> Run workflow, tick "deploy"): runs CI first, then
+#         deploys to the Linux VM over SSH. Rollback = run it again with ref = previous good sha.
+#         Needs repo secrets DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY and environment "prod".
 on:
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
+      deploy:
+        description: "Deploy to the VM after CI passes"
+        type: boolean
+        default: false
       ref:
-        description: "git ref to deploy (rollback: previous good sha)"
+        description: "git ref to test/deploy (rollback: previous good sha)"
         required: false
         default: main
 
@@ -16,22 +25,62 @@ permissions:
   contents: read
 
 concurrency:
-  group: deploy-prod
-  cancel-in-progress: false
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  deploy:
+  test:
+    name: lint + tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    environment: prod
     steps:
       - uses: actions/checkout@v4.2.2
         with:
-          ref: ${{ inputs.ref || github.sha }}
-      - name: Build images (fail fast before touching the VM)
+          ref: ${{ inputs.ref || '' }}
+      - uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.14"
+          cache: pip
+      - name: Install pinned dependencies
         run: |
-          docker build -f infra/superset/Dockerfile -t gridpulse-superset:0.1.0 .
-          docker build -f infra/airflow/Dockerfile -t gridpulse-airflow:0.1.0 .
+          python -m pip install --upgrade pip==25.1.1
+          pip install -r requirements-dev.txt -c constraints.txt
+      - name: Lint (ruff, black, sqlfluff)
+        run: |
+          ruff check .
+          black --check .
+          sqlfluff lint dbt_project/models dbt_project/tests dbt_project/macros
+      - name: Unit tests
+        run: pytest tests/unit --cov
+      - name: dbt pipeline tests (crafted meter histories, DuckDB)
+        run: pytest tests/integration -m dbt
+      - name: GX checkpoint (sample suite; layer suites run in the DAG's gx_gates task)
+        run: python data_quality/gx/run_checkpoint.py --suite sample
+
+  images:
+    name: docker images build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          ref: ${{ inputs.ref || '' }}
+      - name: Build Superset image
+        run: docker build -f infra/superset/Dockerfile -t gridpulse-superset:0.1.0 .
+      - name: Build Airflow image
+        run: docker build -f infra/airflow/Dockerfile -t gridpulse-airflow:0.1.0 .
+
+  deploy:
+    name: deploy to VM
+    needs: [test, images]
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: prod
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
+    steps:
       - name: Deploy over SSH
         env:
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
@@ -39,11 +88,15 @@ jobs:
           USER: ${{ secrets.DEPLOY_USER }}
           REF: ${{ inputs.ref || github.sha }}
         run: |
+          if [ -z "$HOST" ] || [ -z "$USER" ] || [ -z "$SSH_KEY" ]; then
+            echo "::error::DEPLOY_HOST / DEPLOY_USER / DEPLOY_SSH_KEY secrets are not set"; exit 1
+          fi
           install -m 600 /dev/null ~/.ssh_key && echo "$SSH_KEY" > ~/.ssh_key
           ssh -i ~/.ssh_key -o StrictHostKeyChecking=accept-new "$USER@$HOST" bash -s -- "$REF" <<'REMOTE'
           set -euo pipefail
           cd /opt/gridpulse
           git fetch --all --quiet && git checkout --quiet "$1"
+          mkdir -p backups
           docker compose exec -T postgres pg_dump -U postgres -d warehouse -n marts -Fc > "backups/marts_$(date +%Y%m%dT%H%M%S).dump" || true
           docker compose build superset-init && docker compose build airflow-init
           docker compose up -d --wait --wait-timeout 900
